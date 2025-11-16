@@ -5,14 +5,15 @@ using LibUsbDotNet.Main;
 using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Globalization;
 
 namespace FastbootCS
 {
@@ -31,7 +32,7 @@ namespace FastbootCS
 
         private UsbDevice device;
         private string targetSerialNumber;
-        private static string targetGuid = "f72fe0d4-cbcb-407d-8814-9ed673d0dd6b".ToLower();
+        private static string[] targetGuid = ["f72fe0d4-cbcb-407d-8814-9ed673d0dd6b".ToLower(), "1d4b2365-4749-48ea-b38a-7c6fdddd7e26".ToLower()];
 
         public enum Status
         {
@@ -85,7 +86,7 @@ namespace FastbootCS
         {
             foreach (UsbRegistry usbRegistry in UsbDevice.AllDevices)
             {
-                if (!usbRegistry.DevicePath.Contains(targetGuid, StringComparison.OrdinalIgnoreCase))
+                if ((!usbRegistry.DevicePath.Contains(targetGuid[0], StringComparison.OrdinalIgnoreCase))||(!usbRegistry.DevicePath.Contains(targetGuid[1], StringComparison.OrdinalIgnoreCase)))
                     continue;
 
                 if (!usbRegistry.Open(out UsbDevice deviceFound) || deviceFound == null)
@@ -99,10 +100,7 @@ namespace FastbootCS
                     {
                         foreach (var iface in config.InterfaceInfoList)
                         {
-                            if ((byte)iface.Descriptor.Class == 0xFF &&
-                                iface.Descriptor.SubClass == 0x42 &&
-                                iface.Descriptor.Protocol == 0x03 &&
-                                deviceFound.Info.SerialString == targetSerialNumber)
+                            if (((byte)iface.Descriptor.Class == 0xFF && iface.Descriptor.SubClass == 0x42 && iface.Descriptor.Protocol == 0x03 && deviceFound.Info.SerialString == targetSerialNumber)||(((byte)iface.Descriptor.Class == 0xFF && iface.Descriptor.SubClass == 0xFF && iface.Descriptor.Protocol == 0x00 && deviceFound.Info.SerialString == targetSerialNumber)))
                             {
                                 device = deviceFound;
                                 isTargetDevice = true;
@@ -270,7 +268,7 @@ namespace FastbootCS
         {
             var writeEndpoint = device.OpenEndpointWriter(WriteEndpointID.Ep01);
             var readEndpoint = device.OpenEndpointReader(ReadEndpointID.Ep01);
-
+            
             long totalBytes = stream.Length;
             long transferredBytes = 0;
             var buffer = new byte[BLOCK_SIZE];
@@ -303,6 +301,7 @@ namespace FastbootCS
                 int remaining = (int)(totalBytes - transferredBytes);
                 if (remaining > 0)
                 {
+                    
                     await TransferBlock(stream, writeEndpoint, buffer, remaining);
                     transferredBytes += remaining;
 
@@ -336,12 +335,28 @@ namespace FastbootCS
         /// <param name="path">Path to file</param>
         public async Task UploadData(string path,IProgress<double> progress = null)
         {
-            using (var stream = new FileStream(path, FileMode.Open))
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
                 await UploadData(stream,progress);
             }
         }
-        public async Task<Response> FlashPartitionInternal(string partition, Stream fileStream, IProgress<double> progress = null)
+      
+        public async Task<Response> FlashPartition(string partition, string filePath, IProgress<double> progress = null)
+        {
+            if (Sparse.IsSparseImage(filePath))
+            {
+                return await FlashSparseImage(partition, filePath, progress);
+            }
+            else
+            {
+                if (new FileInfo(filePath).Length < (1024L * 1024L * 1024L * 4L))
+                {
+                    return await FlashRawImage(partition, filePath, progress);
+                }
+                throw new Exception("Raw image larger than 4GB is not supported to flash!");
+            }
+        }
+        public async Task<Response> FlashPartition(string partition, Stream fileStream, IProgress<double> progress = null)
         {
             if (Sparse.IsSparseImage(fileStream))
             {
@@ -351,37 +366,91 @@ namespace FastbootCS
             {
                 if (fileStream.Length < (1024L * 1024L * 1024L * 4L))
                 {
+                    fileStream.Position = 0;
                     return await FlashRawImage(partition, fileStream, progress);
                 }
                 throw new Exception("Raw image larger than 4GB is not supported to flash!");
             }
-
         }
-        public Task<Response> FlashPartition(string partition, string filePath, IProgress<double> progress = null) =>
-            FlashPartitionInternal(partition, File.OpenRead(filePath), progress);
-        public Task<Response> FlashPartition(string partition, Stream fileStream, IProgress<double> progress = null) =>
-            FlashPartitionInternal(partition, fileStream, progress);
-        private async Task<Response> FlashRawImageInternal(string partition, Stream stream, IProgress<double> progress)
+
+       
+
+        public async Task<Response> FlashRawImage(string partition, Stream stream, IProgress<double> progress = null)
         {
+            string slot;
+            if (GetIsSolt(partition))
+            {
+                int maxSize = 1024 * 1024 * 1024;
+                string MaxSize = GetMaxDownloadSize().Payload;
+                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    MaxSize = MaxSize.Substring(2).Trim();
+                    maxSize = Convert.ToInt32(MaxSize, 16);
+                }
+                else
+                {
+                    maxSize = Convert.ToInt32(MaxSize);
+                }
+                slot = GetCurrentSolt().Payload.Trim();
+                if (GetIsLogical(partition, slot))
+                {
+                    ResizeLogicalPartition(partition, (int)stream.Length, slot);
+                }
+                await UploadData(stream, progress);
+                return Command($"flash:{partition}_{slot}");
+            }
             await UploadData(stream, progress);
             return Command($"flash:{partition}");
+
         }
-
-        public Task<Response> FlashRawImage(string partition, Stream stream, IProgress<double> progress = null) =>
-            FlashRawImageInternal(partition, stream, progress);
-
-        public Task<Response> FlashRawImage(string partition, string filePath, IProgress<double> progress = null) =>
-            FlashRawImageInternal(partition, File.OpenRead(filePath), progress);
-        public async Task<Response> FlashSparseImageInternal(string partition, Stream fileStram, IProgress<double> progress = null)
+            
+        public async Task<Response> FlashRawImage(string partition, string filePath, IProgress<double> progress = null)
         {
-            using BinaryReader br = new BinaryReader(fileStram, Encoding.Default, leaveOpen: true);
+            string slot;
+            if (GetIsSolt(partition))
+            {
+                int maxSize = 1024 * 1024 * 1024;
+                string MaxSize = GetMaxDownloadSize().Payload;
+                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    MaxSize = MaxSize.Substring(2).Trim();
+                    maxSize = Convert.ToInt32(MaxSize, 16);
+                }
+                else
+                {
+                    maxSize = Convert.ToInt32(MaxSize);
+                }
+                slot = GetCurrentSolt().Payload.Trim();
+                if (GetIsLogical(partition, slot))
+                {
+                    ResizeLogicalPartition(partition, (int)new FileInfo(filePath).Length, slot);
+                }
+                await UploadData(filePath, progress);
+                return Command($"flash:{partition}_{slot}");
+            }
+            await UploadData(filePath, progress);
+            return Command($"flash:{partition}");
+        }
+        public async Task<Response> FlashSparseImage(string partition, Stream stream, IProgress<double> progress = null)
+        {
+            using BinaryReader br = new BinaryReader(stream, Encoding.Default, leaveOpen: true);
             using var sparse = new Sparse(br);
 
             // 获取设备允许的最大下载大小
             int maxSize = 1024 * 1024 * 1024;
             try
             {
-                maxSize = Convert.ToInt32(GetMaxDownloadSize().Payload);
+                string MaxSize = GetMaxDownloadSize().Payload;
+                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    MaxSize = MaxSize.Substring(2).Trim();
+                    maxSize = Convert.ToInt32(MaxSize, 16);
+                }
+                else
+                {
+                    maxSize = Convert.ToInt32(MaxSize);
+                }
+
             }
             catch
             {
@@ -438,15 +507,123 @@ namespace FastbootCS
 
             return lastResponse ?? new Response(Status.OKAY, "No segments flashed");
         }
-        public Task<Response> FlashSparseImage(string partition, Stream stream, IProgress<double> progress = null) =>
-     FlashSparseImageInternal(partition, stream, progress);
 
-        public Task<Response> FlashSparseImage(string partition, string filePath, IProgress<double> progress = null) =>
-            FlashSparseImageInternal(partition, File.OpenRead(filePath), progress);
+
+        public async Task<Response> FlashSparseImage(string partition, string filePath, IProgress<double> progress = null)
+        {
+            using BinaryReader br = new BinaryReader(File.OpenRead(filePath), Encoding.Default, leaveOpen: true);
+            using var sparse = new Sparse(br);
+
+            // 获取设备允许的最大下载大小
+            int maxSize = 1024 * 1024 * 1024;
+            try
+            {
+                string MaxSize = GetMaxDownloadSize().Payload;
+                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    MaxSize = MaxSize.Substring(2).Trim();
+                    maxSize = Convert.ToInt32(MaxSize, 16);
+                }
+                else
+                {
+                    maxSize = Convert.ToInt32(MaxSize);
+                }
+
+            }
+            catch
+            {
+
+            }
+
+            Response lastResponse = null;
+            long totalSourceSize = br.BaseStream.Length;
+            long uploadedSoFar = 0;
+
+            // createOutputStream: 返回可写的 MemoryStream
+            // 使用临时文件流避免将整个片段缓存在内存中，防止大文件占用过多内存
+            Func<int, Stream> createOutputStream = idx =>
+            {
+                // 创建临时文件，FileOptions.DeleteOnClose 在流关闭时会尝试删除临时文件
+                string tmpPath = Path.GetTempFileName();
+                return new FileStream(tmpPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose);
+            };
+
+            // onSegmentReady: 上层处理，上传并 flash
+            async Task OnSegmentReady(int idx, Stream segStream)
+            {
+                // 把每个分段的内部进度映射为总进度：
+                // total = (uploadedSoFar + segStream.Length * (p/100)) / totalSourceSize
+                long segmentLength = segStream.Length;
+                var segmentProgress = new Progress<double>(p =>
+                {
+                    if (totalSourceSize > 0)
+                    {
+                        double totalPercent = (uploadedSoFar + (p / 100.0) * segmentLength) / totalSourceSize * 100.0;
+                        progress?.Report(totalPercent);
+                    }
+                });
+
+                // segStream.Position 已由 SplitSparseAsync 重置为 0
+                await UploadData(segStream, segmentProgress);
+
+                // 上传完成，累加已上传字节并上报总进度
+                uploadedSoFar += segmentLength;
+                if (totalSourceSize > 0)
+                {
+                    progress?.Report((double)uploadedSoFar / totalSourceSize * 100.0);
+                }
+
+                // 执行 flash 命令
+                lastResponse = Command($"flash:{partition}");
+                if (lastResponse.Status != Status.OKAY)
+                {
+                    throw new Exception($"Failed to flash segment {idx}: {lastResponse.Payload}");
+                }
+            }
+
+            await sparse.SplitSparseAsync(maxSize, createOutputStream, OnSegmentReady);
+
+            return lastResponse ?? new Response(Status.OKAY, "No segments flashed");
+        }
         
         public Response GetMaxDownloadSize()
         {
             return Command("getvar:max-download-size");
+        }
+        public Response ResizeLogicalPartition(string partitionName,int size, string solt = "a")
+        {
+            return Command($"resize-logical-partition:{partitionName}_{solt}:{size}");
+        }
+        public Response GetPartitionSize(string partitionName, string solt = "a")
+        {
+            return Command($"getvar:partition-size:{partitionName}_{solt}");
+        }
+        public Response GetCurrentSolt()
+        {
+            return Command("getvar:current-slot");
+        }
+        public bool GetIsLogical(string partitionName,string solt="a")
+        {
+            if (Command($"getvar:is-logical:{partitionName}_{solt}").Payload.Trim()=="yes")
+            {
+                return true;
+            }
+            else
+            {
+                return false;
+            }
+
+        }
+        public bool GetIsSolt(string partitionName)
+        {
+            if (Command($"getvar:has-slot:{partitionName}").Payload.Trim() == "yes")
+            {
+                return true;
+            }
+            else
+            {
+                return false;
+            }
         }
         public async Task<Response> ErasePartition(string partition)
         {
@@ -467,7 +644,7 @@ namespace FastbootCS
             {
                 string devicePath = usbRegistry.DevicePath.ToLower();
 
-                if (devicePath.Contains(targetGuid))
+                if (devicePath.Contains(targetGuid[0])|| devicePath.Contains(targetGuid[1]))
                 {
                     if (usbRegistry.Open(out dev) && dev != null)
                     {
@@ -478,7 +655,7 @@ namespace FastbootCS
                             {
                                 foreach (UsbInterfaceInfo iface in config.InterfaceInfoList)
                                 {
-                                    if ((byte)iface.Descriptor.Class == 0xFF && iface.Descriptor.SubClass == 0x42 && iface.Descriptor.Protocol == 0x03)
+                                    if (((byte)iface.Descriptor.Class == 0xFF && iface.Descriptor.SubClass == 0x42 && iface.Descriptor.Protocol == 0x03)||((byte)iface.Descriptor.Class == 0xFF && iface.Descriptor.SubClass == 0xFF && iface.Descriptor.Protocol == 0x00))
                                     {
                                         devices.Add(dev.Info.SerialString);
                                     }

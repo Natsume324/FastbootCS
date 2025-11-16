@@ -85,18 +85,8 @@ namespace FastbootCS
         }
         public static bool IsSparseImage(string filepath)
         {
-            using (var br = new BinaryReader(File.OpenRead(filepath)))
-            {
-                uint magic = br.ReadUInt32();
-                if (magic == SPARSE_HEADER_MAGIC)
-                {
-                    return true;
-                }
-                else
-                {
-                    return false;
-                }
-            }
+            using var fs = File.OpenRead(filepath);
+            return IsSparseImage(fs);
 
         }
 
