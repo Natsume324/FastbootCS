@@ -86,7 +86,7 @@ namespace FastbootCS
         {
             foreach (UsbRegistry usbRegistry in UsbDevice.AllDevices)
             {
-                if ((!usbRegistry.DevicePath.Contains(targetGuid[0], StringComparison.OrdinalIgnoreCase))||(!usbRegistry.DevicePath.Contains(targetGuid[1], StringComparison.OrdinalIgnoreCase)))
+                if ((!usbRegistry.DevicePath.Contains(targetGuid[0], StringComparison.OrdinalIgnoreCase))&&(!usbRegistry.DevicePath.Contains(targetGuid[1], StringComparison.OrdinalIgnoreCase)))
                     continue;
 
                 if (!usbRegistry.Open(out UsbDevice deviceFound) || deviceFound == null)
@@ -343,7 +343,7 @@ namespace FastbootCS
       
         public async Task<Response> FlashPartition(string partition, string filePath, IProgress<double> progress = null)
         {
-            if (Sparse.IsSparseImage(filePath))
+            if (Sparse.IsSparseImage(filePath) && new FileInfo(filePath).Length > GetMaxDownloadSize())
             {
                 return await FlashSparseImage(partition, filePath, progress);
             }
@@ -358,19 +358,12 @@ namespace FastbootCS
         }
         public async Task<Response> FlashPartition(string partition, Stream fileStream, IProgress<double> progress = null)
         {
-            if (Sparse.IsSparseImage(fileStream))
+            if (fileStream.Length < GetMaxDownloadSize())
             {
-                return await FlashSparseImage(partition, fileStream, progress);
+                return await FlashRawImage(partition, fileStream, progress);
             }
-            else
-            {
-                if (fileStream.Length < (1024L * 1024L * 1024L * 4L))
-                {
-                    fileStream.Position = 0;
-                    return await FlashRawImage(partition, fileStream, progress);
-                }
-                throw new Exception("Raw image larger than 4GB is not supported to flash!");
-            }
+            throw new Exception("Image larger than Max-Download-Size is not supported to flash!");
+
         }
 
        
@@ -380,17 +373,6 @@ namespace FastbootCS
             string slot;
             if (GetIsSolt(partition))
             {
-                int maxSize = 1024 * 1024 * 1024;
-                string MaxSize = GetMaxDownloadSize().Payload;
-                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                {
-                    MaxSize = MaxSize.Substring(2).Trim();
-                    maxSize = Convert.ToInt32(MaxSize, 16);
-                }
-                else
-                {
-                    maxSize = Convert.ToInt32(MaxSize);
-                }
                 slot = GetCurrentSolt().Payload.Trim();
                 if (GetIsLogical(partition, slot))
                 {
@@ -409,17 +391,6 @@ namespace FastbootCS
             string slot;
             if (GetIsSolt(partition))
             {
-                int maxSize = 1024 * 1024 * 1024;
-                string MaxSize = GetMaxDownloadSize().Payload;
-                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                {
-                    MaxSize = MaxSize.Substring(2).Trim();
-                    maxSize = Convert.ToInt32(MaxSize, 16);
-                }
-                else
-                {
-                    maxSize = Convert.ToInt32(MaxSize);
-                }
                 slot = GetCurrentSolt().Payload.Trim();
                 if (GetIsLogical(partition, slot))
                 {
@@ -431,82 +402,6 @@ namespace FastbootCS
             await UploadData(filePath, progress);
             return Command($"flash:{partition}");
         }
-        public async Task<Response> FlashSparseImage(string partition, Stream stream, IProgress<double> progress = null)
-        {
-            using BinaryReader br = new BinaryReader(stream, Encoding.Default, leaveOpen: true);
-            using var sparse = new Sparse(br);
-
-            // 获取设备允许的最大下载大小
-            int maxSize = 1024 * 1024 * 1024;
-            try
-            {
-                string MaxSize = GetMaxDownloadSize().Payload;
-                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                {
-                    MaxSize = MaxSize.Substring(2).Trim();
-                    maxSize = Convert.ToInt32(MaxSize, 16);
-                }
-                else
-                {
-                    maxSize = Convert.ToInt32(MaxSize);
-                }
-
-            }
-            catch
-            {
-
-            }
-
-            Response lastResponse = null;
-            long totalSourceSize = br.BaseStream.Length;
-            long uploadedSoFar = 0;
-
-            // createOutputStream: 返回可写的 MemoryStream
-            // 使用临时文件流避免将整个片段缓存在内存中，防止大文件占用过多内存
-            Func<int, Stream> createOutputStream = idx =>
-            {
-                // 创建临时文件，FileOptions.DeleteOnClose 在流关闭时会尝试删除临时文件
-                string tmpPath = Path.GetTempFileName();
-                return new FileStream(tmpPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose);
-            };
-
-            // onSegmentReady: 上层处理，上传并 flash
-            async Task OnSegmentReady(int idx, Stream segStream)
-            {
-                // 把每个分段的内部进度映射为总进度：
-                // total = (uploadedSoFar + segStream.Length * (p/100)) / totalSourceSize
-                long segmentLength = segStream.Length;
-                var segmentProgress = new Progress<double>(p =>
-                {
-                    if (totalSourceSize > 0)
-                    {
-                        double totalPercent = (uploadedSoFar + (p / 100.0) * segmentLength) / totalSourceSize * 100.0;
-                        progress?.Report(totalPercent);
-                    }
-                });
-
-                // segStream.Position 已由 SplitSparseAsync 重置为 0
-                await UploadData(segStream, segmentProgress);
-
-                // 上传完成，累加已上传字节并上报总进度
-                uploadedSoFar += segmentLength;
-                if (totalSourceSize > 0)
-                {
-                    progress?.Report((double)uploadedSoFar / totalSourceSize * 100.0);
-                }
-
-                // 执行 flash 命令
-                lastResponse = Command($"flash:{partition}");
-                if (lastResponse.Status != Status.OKAY)
-                {
-                    throw new Exception($"Failed to flash segment {idx}: {lastResponse.Payload}");
-                }
-            }
-
-            await sparse.SplitSparseAsync(maxSize, createOutputStream, OnSegmentReady);
-
-            return lastResponse ?? new Response(Status.OKAY, "No segments flashed");
-        }
 
 
         public async Task<Response> FlashSparseImage(string partition, string filePath, IProgress<double> progress = null)
@@ -515,19 +410,10 @@ namespace FastbootCS
             using var sparse = new Sparse(br);
 
             // 获取设备允许的最大下载大小
-            int maxSize = 1024 * 1024 * 1024;
+            long maxSize = 1024 * 1024 * 1024;
             try
             {
-                string MaxSize = GetMaxDownloadSize().Payload;
-                if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                {
-                    MaxSize = MaxSize.Substring(2).Trim();
-                    maxSize = Convert.ToInt32(MaxSize, 16);
-                }
-                else
-                {
-                    maxSize = Convert.ToInt32(MaxSize);
-                }
+                maxSize = GetMaxDownloadSize();
 
             }
             catch
@@ -581,14 +467,25 @@ namespace FastbootCS
                 }
             }
 
-            await sparse.SplitSparseAsync(maxSize, createOutputStream, OnSegmentReady);
+            await sparse.SplitSparseAsync((int)maxSize, createOutputStream, OnSegmentReady);
 
             return lastResponse ?? new Response(Status.OKAY, "No segments flashed");
         }
         
-        public Response GetMaxDownloadSize()
+        public long GetMaxDownloadSize()
         {
-            return Command("getvar:max-download-size");
+            string MaxSize = Command("getvar:max-download-size").Payload;
+            long maxSize;
+            if (MaxSize.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                MaxSize = MaxSize.Substring(2).Trim();
+                maxSize = Convert.ToInt32(MaxSize, 16);
+            }
+            else
+            {
+                maxSize = Convert.ToInt32(MaxSize);
+            }
+            return maxSize;
         }
         public Response ResizeLogicalPartition(string partitionName,int size, string solt = "a")
         {

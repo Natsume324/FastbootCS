@@ -72,6 +72,7 @@ namespace FastbootCS
             using (var br = new BinaryReader(fileStream, Encoding.Default, leaveOpen: true))
             {
                 uint magic = br.ReadUInt32();
+                fileStream.Position = 0; // 重置流位置
                 if (magic == SPARSE_HEADER_MAGIC)
                 {
                     return true;
@@ -81,7 +82,7 @@ namespace FastbootCS
                     return false;
                 }
             }
-
+            
         }
         public static bool IsSparseImage(string filepath)
         {
